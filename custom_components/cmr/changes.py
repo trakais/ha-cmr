@@ -43,8 +43,15 @@ def diff_snapshots(
             }
         )
 
+    pending_rows = {d.rest_id: d for d in old.devices.values() if d.unpaired and d.rest_id}
+    paired_keys = set()
     for key, device in new.devices.items():
         before = old.devices.get(key)
+        if before is None and not device.unpaired:
+            pending = pending_rows.get(device.rest_id)
+            if pending and pending.same_pairing_device(device):
+                before = pending
+                paired_keys.add(before.key)
         label = device.identity
         if before is None:
             if device.unpaired:
@@ -71,7 +78,7 @@ def diff_snapshots(
                 device, event="version", old=before.version, new=device.version,
             )
     for key, device in old.devices.items():
-        if key not in new.devices:
+        if key not in new.devices and key not in paired_keys:
             add("device", "warning", f"{device.identity} removed from the controller", device, event="removed")
 
     for rule_id, rule in new.alerts.items():

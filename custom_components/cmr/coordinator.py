@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from datetime import datetime, timedelta
 import logging
 from typing import TYPE_CHECKING, Any
@@ -11,12 +12,13 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_SCAN_INTERVAL
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
 from .api import CmrApi, CmrApiError, CmrAuthError, CmrNotFoundError
 from .const import CONF_ALLOW_UPGRADES, DEFAULT_SCAN_INTERVAL, DOMAIN
-from .models import CmrSnapshot, parse_device_alerts, parse_link_details, parse_snapshot, strip_secrets
+from .models import CmrSnapshot, parse_snapshot, strip_secrets
 
 if TYPE_CHECKING:
     from .background import BackgroundStore
@@ -41,11 +43,9 @@ OPTIONAL_PATHS = (
 # Menus whose items can hold secrets (a WiFi passphrase), dropped as they arrive.
 SECRET_PATHS = frozenset({"cmr/wifi", "cmr/wifi/radio"})
 
-# Fields the controller computes on print and leaves out of REST responses
-# (also when asked for by name). They are read from the console output of
-# these commands; the REST API can run a console command and return its text.
-LINK_DETAIL_SCRIPT = "/cmr/layout/link/print detail show-ids without-paging"
-DEVICE_DETAIL_SCRIPT = "/cmr/device/print detail show-ids without-paging"
+# Menus with fields the controller computes on print (device `alerts`, link
+# `links`): a GET leaves them out, a `print` with `detail` returns them.
+DETAIL_PATHS = frozenset({"cmr/device", "cmr/layout/link"})
 # `show-devices` lists the devices on which a state alert is active right now
 # (event alerts never are). It prints a table (identities may hold spaces); as
 # a value it yields records, so the script prints one device id per line.
@@ -133,10 +133,44 @@ class CmrCoordinator(DataUpdateCoordinator[CmrSnapshot]):
         self._alert_devices[rule_id] = (dt_util.utcnow(), keys)
         return keys
 
+    def _retain_registered_keys(self, snapshot: CmrSnapshot) -> None:
+        """Keep existing HA entities and automations when a paired device gains its serial."""
+        registry = dr.async_get(self.hass)
+        entry_id = self.config_entry.entry_id
+        names = Counter(d.identity for d in snapshot.devices.values())
+        previous = {d.rest_id: d for d in self.data.devices.values() if d.unpaired} if self.data else {}
+        for device in snapshot.devices.values():
+            registered = registry.async_get_device_by_identifier((DOMAIN, device.key), entry_id)
+            if registered:
+                # The serial is added as an alias when pairing completes.
+                device.registry_key = next((key for domain, key in registered.identifiers
+                                            if domain == DOMAIN and key.startswith(("ids:", "identity:"))), None)
+                continue
+            candidates = [device.pairing_key]
+            before = previous.get(device.rest_id)
+            if before and before.same_pairing_device(device):
+                candidates.append(before.key)
+            if names[device.identity] == 1:
+                candidates.append(f"identity:{device.identity}")
+            for key in candidates:
+                if key.startswith("identity:") and names[device.identity] > 1:
+                    continue
+                old = registry.async_get_device_by_identifier((DOMAIN, key), entry_id)
+                if old and (not old.serial_number or old.serial_number == device.serial):
+                    device.registry_key = key
+                    break
+        snapshot.devices = {d.key: d for d in snapshot.devices.values()}
+
+    async def async_upgrade_snapshot(self, *paths: str) -> CmrSnapshot:
+        """Check current targets and rule membership immediately before starting a fleet job."""
+        rows = await asyncio.gather(*(self.api.get(path) for path in paths))
+        return parse_snapshot(dict(zip(paths, rows, strict=True)))
+
     async def _async_update_data(self) -> CmrSnapshot:
         paths = REQUIRED_PATHS + OPTIONAL_PATHS
         results = await asyncio.gather(
-            *(self.api.get(path) for path in paths), return_exceptions=True
+            *(self.api.post(f"{path}/print", {"detail": True}) if path in DETAIL_PATHS else self.api.get(path) for path in paths),
+            return_exceptions=True,
         )
         raw: dict[str, Any] = {}
         for path, result in zip(paths, results, strict=True):
@@ -157,7 +191,6 @@ class CmrCoordinator(DataUpdateCoordinator[CmrSnapshot]):
                     raise result
                 continue
             raw[path] = [strip_secrets(item) for item in result] if path in SECRET_PATHS and isinstance(result, list) else result
-        await self._merge_console_fields(raw)
         if not self._platform_read:
             try:
                 resource = await self.api.get("system/resource")
@@ -169,6 +202,7 @@ class CmrCoordinator(DataUpdateCoordinator[CmrSnapshot]):
         self.raw = raw
         self.last_poll = dt_util.utcnow()
         snapshot = parse_snapshot(raw)
+        self._retain_registered_keys(snapshot)
         if self.catalog is not None:
             # The cached photos right away; a day-old catalog refetches in the background.
             await self.catalog.async_load()
@@ -183,32 +217,3 @@ class CmrCoordinator(DataUpdateCoordinator[CmrSnapshot]):
                 _LOGGER.exception("Processing controller events failed")
         return snapshot
 
-    async def _merge_console_fields(self, raw: dict[str, Any]) -> None:
-        """Fill in the per-device alert counters and the links' detected ports.
-
-        Both are computed on print and missing from REST responses, so they
-        are parsed from the console's `print detail` output. A user without
-        the policy to run console commands simply goes without them.
-        """
-        for path, script, parse, field in (
-            ("cmr/device", DEVICE_DETAIL_SCRIPT, parse_device_alerts, "alerts"),
-            ("cmr/layout/link", LINK_DETAIL_SCRIPT, parse_link_details, "links"),
-        ):
-            items = raw.get(path)
-            if not isinstance(items, list) or not items or self._console_ok is False:
-                continue
-            try:
-                result = await self.api.post("execute", {"script": script, "as-string": ""})
-            except CmrApiError as err:
-                _LOGGER.info(
-                    "Can't run console commands as this user (%s); per-device alert counters "
-                    "and cable port details stay empty",
-                    err.detail,
-                )
-                self._console_ok = False
-                return
-            self._console_ok = True
-            values = parse(result.get("ret", "") if isinstance(result, dict) else "")
-            for item in items:
-                if item.get(".id") in values:
-                    item[field] = values[item[".id"]]

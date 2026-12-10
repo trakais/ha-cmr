@@ -38,6 +38,8 @@ def registry_device_info(
         # Clients behind NAT share the translated address; a link there would
         # open the wrong box, so only an address that is unique gets one.
         info["configuration_url"] = f"http://{device.address}"
+    if device.serial:
+        info["identifiers"].add((DOMAIN, device.serial))
     if controller and not device.controller:
         info["via_device"] = (DOMAIN, controller.key)
     return info

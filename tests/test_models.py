@@ -75,13 +75,30 @@ def test_alert_summary():
 
 
 def test_parse_links():
-    links = models.parse_links(
-        "*ether2(poe=powered-on,tx=215.9KiB,rx=7.5MiB)--*ether1(,tx=7.2MiB,rx=126.9KiB)"
-    )
-    assert len(links) == 1
+    # As `print detail` returns it (7.26beta1): counters in bytes, no closing brackets.
+    links = models.parse_links("*ether2(poe=powered-on,tx=108528,rx=83416--*ether1(,tx=80744,rx=101648")
+    assert links == [
+        models.PortLink(
+            models.PortEnd("ether2", True, "powered-on", "108528", "83416"),
+            models.PortEnd("ether1", True, None, "80744", "101648"),
+        )
+    ]
+    # The console's form reads the same.
+    links = models.parse_links("*ether2(poe=powered-on,tx=215.9KiB,rx=7.5MiB)--*ether1(,tx=7.2MiB,rx=126.9KiB)")
     assert links[0].a == models.PortEnd("ether2", True, "powered-on", "215.9KiB", "7.5MiB")
     assert links[0].b == models.PortEnd("ether1", True, None, "7.2MiB", "126.9KiB")
+    # An end without a star, a dash in the name, and a second pair.
+    links = models.parse_links(
+        "*sfp-sfpplus1(,tx=1288,rx=5384--sfp-sfpplus1(,tx=2912,rx=6352,"
+        "*ether8(poe=powered-on,tx=1,rx=2--*ether1(poe=waiting-for-load,tx=3,rx=4"
+    )
+    assert [(link.a.interface, link.b.interface, link.b.detected) for link in links] == [
+        ("sfp-sfpplus1", "sfp-sfpplus1", False),
+        ("ether8", "ether1", True),
+    ]
+    assert links[0].b.rx == "6352" and links[1].b.poe == "waiting-for-load"
     assert models.parse_links(None) == []
+    assert models.parse_links("") == []
 
 
 def test_device_from_rest():
@@ -202,50 +219,6 @@ def test_would_downgrade(installed, available, downgrade):
     assert device.would_downgrade is downgrade
     # An upgrade is never offered for the same pair a rule would downgrade.
     assert not (device.would_downgrade and device.update_available)
-
-
-LINK_DETAIL = (
-    "*6  ;;; fiber to building B, sfp-sfpplus1 both ends\r\n"
-    "    layout=Everything node1=all-Site-Core node2=all-Site-Switch\r\n"
-    "    links=*sfp-sfpplus1(,tx=29.9KiB,rx=32.1KiB)--*sfp-sfpplus1(,tx=18.0KiB,\r\n"
-    "       rx=17.3KiB)\r\n"
-    " \r\n"
-    "*7  ;;; 5009 ether2 PoE-out powers ATL ether1\r\n"
-    "    layout=Everything node1=all-Site-Core node2=all-Site-GW\r\n"
-    "    links=*ether2(poe=powered-on,tx=375.5KiB,rx=8.9MiB)--*ether1(,tx=8.9MiB,\r\n"
-    "       rx=369.9KiB)\r\n"
-    " \r\n"
-    "*B  ;;; ZeroTier over LTE to the branch office (its router isn't a CMR client); hAP s\r\n"
-    "       its behind it\r\n"
-    "    layout=Everything node1=all-Site-GW node2=all-hAP-Branch\r\n"
-)
-
-
-DEVICE_DETAIL = """Flags: L - LOCAL; C - CONNECTED
- *1 LC  ids=5DCD392DEAED1A27C7DC5E6572532685C38B11A7CC3B93AA5915386B694E7378/6093A
-        52559427C19BAD31874C8457402EAD9026ADF14AE0910EE7B7720515674
-        peer=peer-5dcd board="RB5009UPr+S+" labels=house,router alerts=0/12 0/9/3/0
-        serial="HMW0BMZMXEY" identity="Site-Core"
-
- *2 C   peer=peer-f6c0 board="CRS320-8P-8B-4S+" labels=sauna,switch alerts=1/12
-        0/9/3/0 serial="HG409N3K4C1" identity="Annex-Switch"
-
- *3  p  peer=peer-new identity="Pending-AP"
-"""
-
-
-def test_parse_device_alerts_from_console():
-    assert models.parse_device_alerts(DEVICE_DETAIL) == {"*1": "0/12 0/9/3/0", "*2": "1/12 0/9/3/0"}
-    assert models.parse_alert_summary("1/12 0/9/3/0").on == 1
-
-
-def test_parse_link_details_from_console():
-    details = models.parse_link_details(LINK_DETAIL)
-    assert set(details) == {"*6", "*7"}  # *B has no detected ports
-    assert details["*6"] == "*sfp-sfpplus1(,tx=29.9KiB,rx=32.1KiB)--*sfp-sfpplus1(,tx=18.0KiB,rx=17.3KiB)"
-    ports = models.parse_links(details["*7"])
-    assert ports[0].a == models.PortEnd("ether2", True, "powered-on", "375.5KiB", "8.9MiB")
-    assert ports[0].b == models.PortEnd("ether1", True, None, "8.9MiB", "369.9KiB")
 
 
 CATALOG = [
@@ -393,3 +366,15 @@ def test_wifi_items():
     })
     assert (radio.selector, radio.bands, radio.band, radio.frequency, radio.disabled) == ([], ["2.4"], "5ghz-ax", "5180", True)
     assert models.split_wifi_labels("-6GHZ,office") == (["office"], ["6"])
+
+
+def test_identity_with_at_sign_in_layout_and_job():
+    snap = models.parse_snapshot({"cmr/device": [
+        {".id": "*1", "identity": "Office", "serial": "S1"},
+        {".id": "*2", "identity": "Office@north", "serial": "S2", "address": "192.0.2.10"},
+    ], "cmr/layout/node": [{"name": "AP", "device": "Office@north@192.0.2.10"}]})
+    assert snap.nodes[0].device_identity == "Office@north"
+    assert snap.device_by_ref(snap.nodes[0].device_ref).key == "S2"
+    for ref, address in (("Office@north@192.0.2.10", "192.0.2.10"), ("Office@north", None)):
+        (row,) = models.parse_job_devices([{"device": ref}], snap)
+        assert (row.identity, row.address, row.device_key) == ("Office@north", address, "S2")

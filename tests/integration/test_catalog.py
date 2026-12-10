@@ -103,3 +103,28 @@ async def test_polls_never_wait_for_the_catalog(
     release.set()
     await hass.async_block_till_done(wait_background_tasks=True)
     assert coordinator.catalog.products == [OLD]
+
+
+async def test_empty_catalog_retries_in_five_minutes_then_uses_daily_cache(hass, monkeypatch, freezer) -> None:
+    from datetime import timedelta
+
+    calls = []
+
+    async def fetch(_session, _url):
+        calls.append(True)
+        if len(calls) == 1:
+            raise catalog.CatalogError("test outage")
+        return [OLD]
+
+    monkeypatch.setattr(catalog, "async_fetch_products", fetch)
+    products = ProductCatalog(hass)
+    await products.async_refresh()
+    freezer.tick(timedelta(minutes=4))
+    await products.async_refresh()
+    assert len(calls) == 1 and not products.products
+    freezer.tick(timedelta(minutes=1))
+    await products.async_refresh()
+    assert len(calls) == 2 and products.products == [OLD]
+    freezer.tick(timedelta(hours=23))
+    await products.async_refresh()
+    assert len(calls) == 2

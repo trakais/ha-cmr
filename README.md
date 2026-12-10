@@ -106,7 +106,7 @@ flowchart LR
   subgraph router["CMR controller"]
     cmr["/cmr menus<br/>devices · alerts · upgrades · layouts"]
     log["/log and /system/clock"]
-    exec["/execute<br/>console output: link ports, device alert counters"]
+    exec["/execute<br/>console output: devices a state alert is active on"]
     rules["alert rules<br/>action.http-url"]
   end
   subgraph ha["Home Assistant"]
@@ -132,8 +132,9 @@ flowchart LR
 ```
 
 1. **Polling.** Every 30 seconds the coordinator reads the CMR menus over the
-   router's REST API in parallel, plus the cable details and per-device alert
-   counters (through `/execute`) and any new controller log lines. `models.py` turns the strings into typed
+   router's REST API in parallel (devices and links with a `print` that asks
+   for `detail`, which adds the per-device alert counters and the cable
+   details) and any new controller log lines. `models.py` turns the strings into typed
    data and fixes known controller quirks.
 2. **Entities and the device registry** are updated from that snapshot.
 3. **The event log** compares the new snapshot with the previous one, classifies
@@ -149,7 +150,7 @@ flowchart LR
 |---|---|
 | `api.py` | REST client; maps router errors to auth / not found / refused |
 | `config_flow.py` | Setup, re-login and options screens |
-| `coordinator.py` | Polling; merges cable details and alert counters from `/execute` |
+| `coordinator.py` | Polling (devices and links with `print` and `detail`); the state alerts' device lists from `/execute` |
 | `models.py` | Parsing, version comparison, quirk fixes (pure Python, tested) |
 | `entity.py`, `sensor.py`, `binary_sensor.py`, `update.py`, `button.py`, `event.py` | Entities |
 | `eventlog.py` | Timeline, log reading, change detection, Repairs, events |
@@ -174,7 +175,7 @@ pairing, rebuilding links, cancelling jobs) need write access.
 | Topology map | `/cmr/layout`, `/cmr/layout/node`, `/cmr/layout/link` | same |
 | Layout background pictures (map) | `/file` (the picture's size and date), `/file/read` | **+ `ftp`, `test`** (optional: without them the map says why the picture is missing) |
 | Wi-Fi card | `/cmr/wifi`, `/cmr/wifi/radio` (passphrases are discarded on arrival) | same |
-| Port names, PoE, SFP, traffic on cables; per-device alert counters | `/execute` running `/cmr/layout/link/print detail` and `/cmr/device/print detail` | same (works read-only) |
+| Port names, PoE, SFP, traffic on cables; per-device alert counters | `POST /cmr/layout/link/print` and `/cmr/device/print` with `detail` | same |
 | Timeline and issues | `/log` (new lines only), `/system/clock` | same |
 | Instant alerts | Controller calls `POST /api/webhook/<id>` | (the controller must reach Home Assistant) |
 | Install update, run rule, check versions | `/cmr/device/upgrade`, `/cmr/upgrade/trigger`, `/cmr/upgrade/version-check` | **+ `write`**, and the *Allow actions on the controller* option |
@@ -529,9 +530,9 @@ controller's default `pairing-requirement=confirm`, every new device that
 connects waits for approval on the controller. The integration turns that
 into a Repair issue (*Settings → Repairs*): "*Office-AP* is waiting to be
 paired". With *Allow actions on the controller* on, the issue is fixable
-and approves the pairing; the *Devices* card shows an *Approve* button on
-the row as well. A device whose own side still has to agree shows "waiting
-for approval on the device" instead, with the command to run there.
+and approves the pairing. If the device requires its own password, enter
+its credentials in *Settings → Repairs*. The integration checks the device's
+pairing state on the controller before reporting success.
 
 For a phone notification, listen for the timeline event:
 
@@ -586,8 +587,8 @@ then runs the actions of an active state alert again (its log line, script
 and push), so alerts that are active arrive once more.
 
 Which devices a state alert is active on is read through `/execute` (the
-console's list carries device ids), like the device alert counters (the user
-from *Prepare the controller* may). An event alert is never active, so there
+console's list carries device ids; the user from *Prepare the controller*
+may). An event alert is never active, so there
 is nothing to list for it. A user
 that is not allowed console commands gets the counts only, and the cards say
 so.
@@ -596,17 +597,18 @@ so.
 
 With *Allow actions on the controller* on and `write` on the router user:
 
-- **Install** on a device's RouterOS update upgrades that one device to the
-  version its channel offers, the same way as the controller's own *Upgrade*
-  button, so the controller downloads the packages it needs. It only offers
-  versions newer than the installed one. A different version asked for
-  explicitly (`update.install` with `version`) is pinned instead, and the
-  controller installs a pinned version only from packages it already has
-  (its packages directory or cache).
+- **Install** pins the newer RouterOS version shown in the update dialog.
+  You can also select a version explicitly with `update.install`. Targets must
+  be in the 7.26 series or later, including prerelease builds. Installing an
+  earlier series would disconnect the device from CMR. From 7.26beta3, CMR can
+  download a pinned release offered by a channel. For other pins, or on earlier
+  controllers, the packages must be in the controller's package directory or cache.
 - **Run upgrade rule** starts that rule's job now. It refuses while the rule's
   channel would move any device to an *older* version (the controller treats
   any different version as an upgrade); the button's attributes list the
-  devices that would upgrade or downgrade.
+  devices that would upgrade or downgrade. Under the default stop-on-failure
+  policy, an offline or up-to-date member can stop the whole job. The button
+  lists those members and declines to start it.
 - **Check for new versions** asks the controller to check its channels now.
 - **Reboot** (a device's button, or *Reboot* on its card on the map, after a
   confirmation) restarts it through the controller; it is back in about a
@@ -675,8 +677,8 @@ names or comments.
   the controller's layout editor. Nodes without saved coordinates are placed in a row below the others.
   Without any layouts, the map puts the controller on top and every other
   device in a row below it.
-- **Ports, PoE and traffic.** REST leaves out a link's detected ports, so they
-  are read from the console's `print detail` output through `/execute`. Each
+- **Ports, PoE and traffic.** A plain REST read leaves out a link's detected
+  ports, so links are read with a `print` that asks for `detail`. Each
   cable shows the port at both ends next to its own device; ⚡ marks the port
   that supplies PoE, and amber pulses run toward the device it powers. SFP
   ports are drawn as fiber, `ether`/`combo` as copper, `wifi` as wireless.
@@ -735,7 +737,8 @@ nodes as one atomic operation.
   controller, and the controller only to Home Assistant (webhook). The one
   exception is the product catalog, which adds product photos, names and port
   counts to devices: Home Assistant fetches MikroTik's public product list
-  from `api.mikrotik.com` once a day, and browsers load the photos from
+  from `api.mikrotik.com` once a day. An empty catalog retries after five
+  minutes. Browsers load the photos from
   `cdn.mikrotik.com`. Without internet access the cards simply go without them.
 - Layout pictures are kept in Home Assistant's cache folder
   (`.cache/cmr/backgrounds`, not part of backups) and removed with the
@@ -754,7 +757,7 @@ nodes as one atomic operation.
 | Setup says "This router has no /cmr menu" | The user's group lacks `api` (REST needs it), or the `cmr` package/controller isn't enabled. |
 | Setup says "Can't reach the REST API" | `www-ssl` disabled, a firewall, the service's `address` list, or *Use HTTPS* doesn't match the service. If Home Assistant runs in a VM or container, check it can route to the controller. |
 | "The controller rejected the login" | Wrong password, or the user's `address` doesn't include Home Assistant's address. |
-| Cables have no port names | The controller didn't detect ports for that link (it shows dashed), or `/execute` was refused; the log says so once. |
+| Cables have no port names | The controller didn't detect ports for that link (it shows dashed). |
 | The events card stays empty | The user can't read `/log`, or the controller's log is empty. Check the integration's debug log. |
 | No upgrade buttons | Turn on *Allow actions on the controller* in the options. |
 | "The controller refused to upgrade …" | The user lacks `write`, or the controller refused the job; the message carries its reason. |
@@ -778,15 +781,14 @@ Handled by the integration:
   version, which can be older (a device on a testing build whose rule uses
   `stable`). The update entity compares RouterOS versions (dev builds < beta
   < rc < release) and only offers newer ones; an explicit version pin is the
-  user's call.
+  user's call within CMR's supported RouterOS series.
 - **Negative layout coordinates** come back as unsigned 32-bit numbers
   (`4294967294` for −2) and are converted back.
-- **REST omits computed fields**: a link's detected ports (`links`) and a
-  device's alert counters (`alerts`) are missing from REST responses, and
-  neither `proplist` nor `get` returns them. They are read from the console's
-  `print detail` output through `/execute`, so they need a user that may run
-  console commands; a stricter user just goes without them (no port chips on
-  cables, no per-device *Active alerts* sensor).
+- **Computed fields need `detail`**: a link's detected ports (`links`) and a
+  device's alert counters (`alerts`) are missing from a `GET`, `get` and
+  `proplist`; a `print` with `detail` returns them. In that form `links`
+  leaves out each port's closing bracket and gives the traffic counters in
+  bytes; both forms are read.
 
 Not available yet:
 

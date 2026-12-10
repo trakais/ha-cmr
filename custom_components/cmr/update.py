@@ -1,4 +1,4 @@
-"""RouterOS update entities, one per managed device (RouterBOOT firmware is not covered)."""
+"""RouterOS update entities, one per managed device."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from .api import CmrApiError
 from .const import CONF_ALLOW_UPGRADES, DOMAIN
 from .coordinator import CmrConfigEntry
 from .entity import CmrDeviceEntity, async_add_per_device
-from .models import CmrDevice, is_newer
+from .models import CmrDevice, cmr_supported_version, is_newer
 
 FIRMWARE = UpdateEntityDescription(
     key="update",
@@ -51,11 +51,8 @@ class CmrFirmwareUpdate(CmrDeviceEntity, UpdateEntity):
 
     The controller flags any *different* version as an upgrade; an older
     available version (an internal build ahead of its channel) is reported as
-    up to date and never installed by default. Installing the version the
-    channel offers goes through the device's channel, like the controller's
-    own Upgrade button: the controller downloads what it needs. Only another
-    version, asked for explicitly, is pinned, and the controller installs a
-    pinned version only from packages it already has (ARCHITECTURE W18).
+    up to date and never installed by default. Pin the checked target so a
+    channel change cannot substitute another release after validation.
     """
 
     _installing_to: str | None = None
@@ -113,6 +110,9 @@ class CmrFirmwareUpdate(CmrDeviceEntity, UpdateEntity):
             # A rebooting device has no available-version; keep showing the target.
             return self._installing_to
         return device.available_version if device.update_available else device.version
+
+    def version_is_newer(self, latest_version: str, installed_version: str) -> bool:
+        return is_newer(latest_version, installed_version)
 
     @property
     def in_progress(self) -> bool:
@@ -179,27 +179,36 @@ class CmrFirmwareUpdate(CmrDeviceEntity, UpdateEntity):
         device = self.device
         if device is None:
             raise HomeAssistantError(translation_domain=DOMAIN, translation_key="device_gone")
-        target = version or (device.available_version if device.update_available else None)
+        target = version if version is not None else (device.available_version if device.update_available else None)
         if target is None:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="no_newer_version",
                 translation_placeholders={"device": device.identity, "version": device.version or "?"},
             )
-        if version is None and not is_newer(target, device.version):
-            # Never let a default install downgrade; an explicit version is the user's call.
+        if not cmr_supported_version(target):
             raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="no_newer_version",
-                translation_placeholders={"device": device.identity, "version": device.version or "?"},
+                translation_domain=DOMAIN, translation_key="unsupported_version",
+                translation_placeholders={"version": target},
+            )
+        try:
+            current = CmrDevice.from_rest(await self.coordinator.api.get(f"cmr/device/{device.rest_id}"))
+        except CmrApiError as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="command_failed",
+                translation_placeholders={"detail": err.detail},
+            ) from err
+        if not device.same_pairing_device(current):
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="device_gone")
+        if version is None and (current.available_version != target or not is_newer(target, current.version)):
+            await self.coordinator.async_request_refresh()
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="offer_changed",
+                translation_placeholders={"device": current.identity},
             )
         # `duration` ends the command's progress output, not the upgrade job,
         # which keeps running on the controller.
-        payload = {"numbers": device.rest_id, "duration": "2s"}
-        if target != device.available_version:
-            # Only an explicitly requested other version is pinned: a pinned
-            # version must already be on the controller, it isn't downloaded.
-            payload["channel"] = target
+        payload = {"numbers": device.rest_id, "duration": "2s", "channel": target}
         jobs_before = frozenset(str(job.get(".id")) for job in self.coordinator.data.upgrade_jobs)
         try:
             await self.coordinator.api.post("cmr/device/upgrade", payload)

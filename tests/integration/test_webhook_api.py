@@ -12,18 +12,15 @@ from custom_components.cmr.const import EVENT_ALERT
 from .conftest import FakeController
 
 
-def test_parse_payload_tolerates_broken_json() -> None:
+def test_only_unambiguous_json_identifies_a_pushed_alert() -> None:
     assert webhook.parse_payload('{"alert": "cpu>95%", "severity": "high"}') == {"alert": "cpu>95%", "severity": "high"}
-    # A message with an unescaped quote breaks the JSON; the pairs are still recovered.
-    broken = '{"alert":"link","severity":"low","message":"port "ether1" down"}'
-    assert webhook.parse_payload(broken)["alert"] == "link"
-    assert webhook.parse_payload("plain text") == {"message": "plain text"}
-    assert webhook.parse_payload("") == {}
-    assert webhook.parse_payload("[1, 2]") == {"message": [1, 2]}
+    for body in ('{"alert":"link","message":"port "ether1" down"}', '{"alert":"link","alert":"cpu"}',
+                 '""', "plain text", "", "[1, 2]", '{"nested":{}}'):
+        assert webhook.parse_payload(body) is None
 
 
 def test_normalize_alert() -> None:
-    alert = webhook.normalize_alert({"alert": "cpu>95%", "severity": "HIGH", "device": "unknown", "identity": "AP1", "version": ""})
+    alert = webhook.normalize_alert({"alert": "cpu>95%", "severity": "HIGH", "identity": "AP1", "version": ""})
     assert alert == {
         "alert": "cpu>95%", "rule_id": None, "severity": "high", "category": None, "device": "AP1", "serial": None,
         "address": None, "version": None, "available_version": None, "upgrade_version": None, "upgrade_state": None,
@@ -119,7 +116,6 @@ async def test_push_alerts_sets_and_clears_http_actions(
 
     # Stop: only our actions are cleared.
     rules[1]["action.http-url"] = "https://example.invalid/other"
-    await entry.runtime_data.async_refresh()
     await client.send_json({"id": 2, "type": "cmr/alert_push", "entry_id": entry.entry_id, "enable": False})
     reply = await client.receive_json()
     assert reply["success"] and reply["result"]["done"] == len(rules) - 1
@@ -219,3 +215,41 @@ async def test_pushed_alert_device_from_its_text(hass: HomeAssistant, entry, con
     assert (await client.post("/api/webhook/test-webhook-id", data=body)).status == 200
     await hass.async_block_till_done()
     assert [data["device_key"] for data in fired] == ["S0000000002", None]
+
+
+async def test_malformed_push_stays_unattributed(hass, entry, hass_client) -> None:
+    fired = []
+    hass.bus.async_listen(EVENT_ALERT, lambda e: fired.append(e.data))
+    body = '{"device":"Site-GW","device":"Site-AP1","alert":"cpu>95%","severity":"critical","message":"[message]"}'
+    client = await hass_client()
+    assert (await client.post("/api/webhook/test-webhook-id", data=body)).status == 200
+    await hass.async_block_till_done()
+    (data,) = fired
+    assert data["message"] == body and data["device_key"] is None and data["rule_id"] is None
+    assert data["severity"] == "medium"
+    last = next(e for e in reversed(entry.runtime_data.eventlog.events) if e["source"] == "push")
+    assert last["message"] == body and last["device_name"] is None
+
+
+async def test_webhook_removal_can_resume_after_an_interrupted_unset(hass, controller, entry, monkeypatch) -> None:
+    rule = controller.data["cmr/alert"][0]
+    rule.update(webhook.alert_http_action("http://ha.local:8123", "test-webhook-id", rule[".id"]))
+    await entry.runtime_data.async_refresh()
+    api_client = entry.runtime_data.api
+    normal = controller._post
+
+    def interrupt(path, body):
+        if path == "cmr/alert/unset" and body["value-name"] == "action.http-method":
+            raise api.CmrApiError("temporarily unavailable")
+        return normal(path, body)
+
+    monkeypatch.setattr(controller, "_post", interrupt)
+    done, failures = await webhook.async_remove_alert_webhooks(api_client, "test-webhook-id")
+    assert not done and failures and "action.http-url" in rule and "action.http-body" not in rule
+    await entry.runtime_data.async_refresh()
+    monkeypatch.setattr(controller, "_post", normal)
+    controller.calls.clear()
+    assert await webhook.async_remove_alert_webhooks(api_client, "test-webhook-id") == (1, [])
+    assert [body["value-name"] for _, path, body in controller.calls if path == "cmr/alert/unset"] == [
+        "action.http-method", "action.http-url",
+    ]

@@ -450,21 +450,21 @@
   {
    ".id": "*1",
    "layout": "Main",
-   "links": "*ether2(poe=powered-on,tx=126.4KiB,rx=3493.4KiB)--*ether1(,tx=2995.0KiB,rx=190.5KiB)",
+   "links": "*ether2(poe=powered-on,tx=129433,rx=3577241--*ether1(,tx=3066880,rx=195072",
    "node1": "Site-Core",
    "node2": "Site-GW"
   },
   {
    ".id": "*2",
    "layout": "Main",
-   "links": "*ether8(poe=powered-on,tx=1208,rx=2032)--*ether1(poe=waiting-for-load,tx=14.0KiB,rx=8.2KiB)",
+   "links": "*ether8(poe=powered-on,tx=1208,rx=2032--*ether1(poe=waiting-for-load,tx=14336,rx=8396",
    "node1": "Site-Core",
    "node2": "Annex-Switch"
   },
   {
    ".id": "*3",
    "layout": "Annex",
-   "links": "*ether8(poe=powered-on,tx=7.8KiB,rx=10.0KiB)--*ether1(,tx=12.5KiB,rx=9.0KiB)",
+   "links": "*ether8(poe=powered-on,tx=7987,rx=10240--*ether1(,tx=12800,rx=9216",
    "node1": "Annex-AP",
    "node2": "Site-AP1"
   },
@@ -483,28 +483,28 @@
   {
    ".id": "*6",
    "layout": "Everything",
-   "links": "*sfp-sfpplus1(,tx=2888,rx=3536)--*sfp-sfpplus1(,tx=10.0KiB,rx=7.8KiB)",
+   "links": "*sfp-sfpplus1(,tx=2888,rx=3536--*sfp-sfpplus1(,tx=10240,rx=7987",
    "node1": "all-Site-Core",
    "node2": "all-Annex-AP"
   },
   {
    ".id": "*7",
    "layout": "Everything",
-   "links": "*ether2(poe=powered-on,tx=126.4KiB,rx=3493.4KiB)--*ether1(,tx=2995.0KiB,rx=190.5KiB)",
+   "links": "*ether2(poe=powered-on,tx=129433,rx=3577241--*ether1(,tx=3066880,rx=195072",
    "node1": "all-Site-Core",
    "node2": "all-Site-GW"
   },
   {
    ".id": "*8",
    "layout": "Everything",
-   "links": "*ether8(poe=powered-on,tx=1208,rx=2032)--*ether1(poe=waiting-for-load,tx=14.0KiB,rx=8.2KiB)",
+   "links": "*ether8(poe=powered-on,tx=1208,rx=2032--*ether1(poe=waiting-for-load,tx=14336,rx=8396",
    "node1": "all-Site-Core",
    "node2": "all-Annex-Switch"
   },
   {
    ".id": "*9",
    "layout": "Everything",
-   "links": "*ether8(poe=powered-on,tx=7.8KiB,rx=10.0KiB)--*ether1(,tx=12.5KiB,rx=9.0KiB)",
+   "links": "*ether8(poe=powered-on,tx=7987,rx=10240--*ether1(,tx=12800,rx=9216",
    "node1": "all-Annex-AP",
    "node2": "all-Site-AP1"
   },
@@ -517,14 +517,14 @@
   {
    ".id": "*C",
    "layout": "Everything",
-   "links": "*ether5(poe=powered-on,tx=512,rx=512)--*ether1(,tx=3584,rx=4736)",
+   "links": "*ether5(poe=powered-on,tx=512,rx=512--*ether1(,tx=3584,rx=4736",
    "node1": "all-Site-Core",
    "node2": "all-Site-AP2"
   },
   {
    ".id": "*D",
    "layout": "Main",
-   "links": "*ether5(poe=powered-on,tx=512,rx=512)--*ether1(,tx=3584,rx=4736)",
+   "links": "*ether5(poe=powered-on,tx=512,rx=512--*ether1(,tx=3584,rx=4736",
    "node1": "Site-Core",
    "node2": "Site-AP2"
   }

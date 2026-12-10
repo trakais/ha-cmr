@@ -70,22 +70,20 @@ async def test_older_channel_version_is_not_an_update(hass: HomeAssistant, entry
     assert hass.states.get(entity_id(hass, "sensor", f"{CONTROLLER}_updates_available")).state == "0"
 
 
-async def test_computed_fields_are_merged(hass: HomeAssistant, entry, controller: FakeController) -> None:
-    """Alert counters and link ports only exist in the console's print output."""
+async def test_computed_fields_are_read(hass: HomeAssistant, entry, controller: FakeController) -> None:
+    """Alert counters and link ports come with a `print` that asks for `detail`."""
     alerts = hass.states.get(entity_id(hass, "sensor", f"{CONTROLLER}_active_alerts"))
     assert alerts and alerts.state == "0" and alerts.attributes["matching_rules"] == 12
     firing = hass.states.get(entity_id(hass, "sensor", "S0000000006_active_alerts"))
     assert firing and firing.state == "1"
     snapshot = entry.runtime_data.data
     with_ports = [link for link in snapshot.links if link.ports]
-    assert with_ports, "console link details were not merged"
+    assert with_ports, "link ports were not read"
     assert with_ports[0].ports[0].a.interface.startswith(("ether", "sfp"))
-    scripts = {payload["script"] for method, path, payload in controller.calls if path == "execute"}
-    assert scripts == {
-        "/cmr/device/print detail show-ids without-paging",
-        "/cmr/layout/link/print detail show-ids without-paging",
-    }
-    assert not any(path.endswith("/print") and ".proplist" in (payload or {}) for _, path, payload in controller.calls)
+    assert with_ports[0].ports[0].a.tx.isdigit()  # bytes, as the controller gives them
+    prints = {path for _, path, payload in controller.calls if path.endswith("/print") and (payload or {}).get("detail")}
+    assert prints == {"cmr/device/print", "cmr/layout/link/print"}
+    assert not any(path == "execute" for _, path, _ in controller.calls)
 
 
 @pytest.mark.wifi_logs
@@ -251,16 +249,15 @@ async def test_offline_issue_uses_the_controllers_timestamp(hass: HomeAssistant,
 
 
 async def test_console_not_allowed_still_loads(hass: HomeAssistant, controller: FakeController, make_entry) -> None:
-    """A read-only user can't run console commands; cables just lose their ports."""
+    """A user without console commands still gets cable ports and alert counters (they come with `print`)."""
     controller.console_ok = False
     entry = make_entry()
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert entry.state is ConfigEntryState.LOADED
-    assert all(not link.ports for link in entry.runtime_data.data.links)
-    assert all(device.alerts is None for device in entry.runtime_data.data.devices.values())
-    # Tried once, not on every poll.
-    assert sum(path == "execute" for _, path, _ in controller.calls) == 1
+    assert any(link.ports for link in entry.runtime_data.data.links)
+    assert any(device.alerts is not None for device in entry.runtime_data.data.devices.values())
+    assert not any(path == "execute" for _, path, _ in controller.calls)
 
 
 async def test_up_to_date_device_without_available_version(hass: HomeAssistant, controller: FakeController, make_entry) -> None:
@@ -338,3 +335,48 @@ async def test_websocket_sends_each_product_once(hass: HomeAssistant, entry, has
     # The board name fits two variants: the device says so, the shared product doesn't.
     assert by_name["Site-Core"]["product_ambiguous"] is True and "ambiguous" not in payload["products"]["RB5009UPr+S+IN"]
     assert by_name["Site-GW"]["product"] is None
+
+
+async def test_forwarded_logs_keep_their_device_and_scrub_credentials(hass, controller, make_entry, monkeypatch) -> None:
+    from . import conftest
+
+    gw = controller.device("Site-GW")
+    gw["identity"] = "Site@GW"
+    lines = [
+        (2, "interface,info", f"Site@GW|RB|{gw['address']}: ether1 link down"),
+        (1, "system,info", f"Site@GW|RB|{gw['address']}: user changed by admin (/user set password=\"example phrase\")"),
+        (1, "interface,info", "Missing@GW|RB|192.0.2.200: ether1 link down"),
+    ]
+    monkeypatch.setattr(conftest, "LOG_LINES", lines)
+    entry = make_entry()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    logs = [e for e in entry.runtime_data.eventlog.events if e["source"] == "log"]
+    assert [(e["category"], e["device_name"]) for e in logs] == [("link", "Site@GW"), ("config", "Site@GW"), ("link", None)]
+    assert "example phrase" not in str(logs) and "password=***" in logs[1]["message"]
+
+
+async def test_existing_timeline_is_scrubbed_on_load(hass, controller, make_entry, hass_storage):
+    entry = make_entry()
+    key = f"cmr.{entry.entry_id}.events"
+    old = {"id": "old", "source": "log", "title": "secret=example1",
+           "message": 'password="example two"', "data": {"command": "passphrase=example3"}}
+    hass_storage[key] = {"version": 1, "minor_version": 1, "key": key, "data": {"events": [old]}}
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    stored = next(e for e in entry.runtime_data.eventlog.events if e["id"] == "old")
+    assert stored["title"] == "secret=***" and stored["message"] == "password=***"
+    assert stored["data"] == {"command": "passphrase=***"}
+
+
+async def test_diagnostics_scrub_alert_action_secrets(hass, controller, entry, hass_client):
+    from custom_components.cmr.webhook import alert_http_action
+
+    rule = controller.data["cmr/alert"][0]
+    rule.update(alert_http_action("http://ha.local:8123", "unique-test-token", rule[".id"]))
+    rule["action.http-headers"] = "Example: private-header"
+    await entry.runtime_data.async_refresh()
+    diagnostics = await get_diagnostics_for_config_entry(hass, hass_client, entry)
+    assert "private-header" not in str(diagnostics) and "unique-test-token" not in str(diagnostics)
+    for field in ("action.http-url", "action.http-body", "action.http-headers"):
+        assert diagnostics["raw"]["cmr/alert"][0][field] == "**REDACTED**"

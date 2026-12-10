@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.2
+
+- RouterOS installs recheck and pin the version shown in Home Assistant. Direct installs, rule runs and scheduled jobs started from Home Assistant require the 7.26 series or later, including development builds, betas and release candidates. On controllers older than 7.26beta3, pinned packages must already be in the cache or packages directory.
+- Pairing preserves existing entities and confirms device approval. Upgrade rules identify devices that would stop a job, and the timeline recognizes upgrade restarts and redacts credentials in controller logs. This release also improves webhook cleanup, alert and cable data, catalog retries, and cards receiving replies out of order.
+
 ## 0.14.1
 - Map: the dotted background moves and zooms with the map instead of standing still while you pan, and its dots mark the 20-unit snap grid (spread out further when zoomed out).
 

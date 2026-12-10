@@ -216,6 +216,18 @@
     },
     "rule_nothing_to_do": {
       "message": "Visas {rule} ierīces jau ir atjauninātas."
+    },
+    "offer_changed": {
+      "message": "Ierīcei {device} piedāvātā RouterOS versija ir mainījusies. Pārbaudiet pašreizējo versiju un atkārtojiet atjaunināšanu."
+    },
+    "unsupported_version": {
+      "message": "CMR darbībai nepieciešama RouterOS 7.26 vai jaunāka versija, tostarp pirmslaidiena versijas. Versiju {version} nevar instalēt."
+    },
+    "rule_disabled": {
+      "message": "Atjaunināšanas kārtula {rule} ir atspējota."
+    },
+    "rule_would_stop": {
+      "message": "Kārtula {rule} apstājas pie pirmās kļūdas. Šīs ierīces nav sasniedzamas vai tām nav atjauninājuma: {devices}."
     }
   },
   "selector": {

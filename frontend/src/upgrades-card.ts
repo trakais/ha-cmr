@@ -182,9 +182,8 @@ export class CmrUpgradesCard extends CmrEntryCard<UpgradesConfig> {
           ? html`<div class="muted small note">CMR counts <i>no upgrade available</i> as a failed upgrade: the
               device already ran the target version, or that version's packages weren't found.
               ${pinned
-                ? html`This job pins <span class="mono">${job.channel}</span>, and the controller installs a pinned
-                    version only from packages it already has (its packages directory or cache). An upgrade through
-                    the device's channel downloads them.`
+                ? html`This job pins <span class="mono">${job.channel}</span>. Check that the update server or
+                    the controller has all packages for this version and device architecture.`
                 : nothing}</div>`
           : nothing}`;
     }

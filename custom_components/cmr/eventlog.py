@@ -48,9 +48,12 @@ from .logparse import (
     gmt_offset_seconds,
     log_id_value,
     parse_router_time,
+    redact_log,
     wifi_log_event,
 )
 from .models import CmrSnapshot, split_list
+from .upgrade_restarts import UpgradeRestarts
+from .webhook import pushes_to_home_assistant
 
 if TYPE_CHECKING:
     from .coordinator import CmrConfigEntry
@@ -99,6 +102,7 @@ class CmrEventLog:
         self._seq = itertools.count()
         self._controller_uptime: int | None = None
         self._offline_since: dict[str, datetime] = {}
+        self._upgrade_restarts = UpgradeRestarts()
         self._gmt_offset: int | None = None
         self._clock_read: datetime | None = None
         # Whether the controller filters `/log` by id itself; None until checked.
@@ -118,9 +122,19 @@ class CmrEventLog:
     async def async_load(self) -> None:
         data = await self._store.async_load() or {}
         self.events.extend(data.get("events", []))
+        scrubbed = False
+        for event in self.events:
+            if event.get("source") == "log":
+                for fields in (event, event.get("data") or {}):
+                    for key, value in fields.items():
+                        if isinstance(value, str) and (clean := redact_log(value)) != value:
+                            fields[key] = clean
+                            scrubbed = True
         self.engine = InsightEngine(data.get("engine"), *detection_settings(self.entry.options))
         self.last_log_id = data.get("last_log_id")
         self._mac_hosts = data.get("mac_hosts", {})
+        if scrubbed:
+            self._save()
         # Repairs aren't kept across restarts; show the still-active ones again.
         for insight in self.engine.active.values():
             self._repair(insight, active=True)
@@ -173,13 +187,16 @@ class CmrEventLog:
         replay = self.last_log_id is None and not self.events
         events = await self._read_log(api, snapshot, now)
         events += await self._read_wifi_logs(api, snapshot, now, replay=replay)
+        await self._upgrade_restarts.poll(api, previous, snapshot, now)
         if previous is not None:
             webhook_id = self.entry.data.get(CONF_WEBHOOK_ID) or ""
             pushed = frozenset(
                 rule.rest_id for rule in snapshot.alerts.values()
-                if webhook_id and webhook_id in (rule.webhook_url or "")
+                if pushes_to_home_assistant(rule.webhook_url, webhook_id)
             )
-            events += diff_snapshots(previous, snapshot, now, pushed)
+            changes = diff_snapshots(previous, snapshot, now, pushed)
+            self._upgrade_restarts.annotate(changes, snapshot, now)
+            events += changes
         self._ingest(events, snapshot, now, replay=replay)
 
     async def _read_log(self, api: CmrApi, snapshot: CmrSnapshot, now: datetime) -> list[dict[str, Any]]:
@@ -211,7 +228,8 @@ class CmrEventLog:
         events = []
         for item in items:
             topics = split_list(str(item.get("topics", "")).replace(";", ","))
-            parsed = classify(topics, str(item.get("message", "")))
+            message = redact_log(str(item.get("message", "")))
+            parsed = classify(topics, message)
             if parsed.category in ("api", "login") and parsed.data.get("user") == own_user:
                 # This integration's own polling; its failures are kept (security).
                 continue
@@ -220,14 +238,16 @@ class CmrEventLog:
             # Lines about another device's interface (e.g. centrally managed
             # radios named after the AP) belong to that device.
             owner = None
-            if parsed.data.get("interface"):
+            if ref := parsed.data.get("source_device"):
+                owner = snapshot.device_by_ref(ref)
+            elif parsed.data.get("interface"):
                 identity = find_identity(parsed.data["interface"], identities)
                 owner = snapshot.device_by_identity(identity) if identity else None
             elif parsed.category == "cmr":
                 # CMR's own lines (alert actions, upgrades, pairing) name the
                 # device they are about: "hAP@192.0.2.5 failed to upgrade …".
-                owner = snapshot.devices.get(find_device(str(item.get("message", "")), named) or "")
-            device = owner or controller
+                owner = snapshot.devices.get(find_device(message, named) or "")
+            device = owner if ref else owner or controller
             if parsed.category == "dhcp" and parsed.data.get("host"):
                 self._mac_hosts[parsed.data["mac"]] = parsed.data["host"]
             event = {
@@ -236,7 +256,7 @@ class CmrEventLog:
                 "category": parsed.category,
                 "severity": parsed.severity,
                 "title": parsed.title,
-                "message": str(item.get("message", "")),
+                "message": message,
                 "topics": topics,
                 "data": parsed.data,
                 "device_key": device.key if device else None,
@@ -308,7 +328,7 @@ class CmrEventLog:
             when = (local - offset).replace(tzinfo=UTC) if local else now
             if when < start:
                 continue  # the controller may ignore time-start and send everything
-            device = snapshot.device_by_identity(parsed.data["identity"])
+            device = snapshot.device_by_ref(parsed.data["source"])
             key = (parsed.data["mac"], parsed.data["event"], device.identity if device else "")
             seen = self._wifi_seen.get(key)
             if seen is not None and abs((seen - when).total_seconds()) < 3:
@@ -562,7 +582,7 @@ class CmrEventLog:
                     "name": device.identity,
                     "connected": device.connected,
                     "pending": device.unpaired,
-                    "disconnected_for": down_for,
+                    "disconnected_for": None if device.key in self._upgrade_restarts.devices else down_for,
                 }
             )
         return states

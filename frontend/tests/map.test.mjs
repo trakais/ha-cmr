@@ -8,6 +8,7 @@ function load(path) {
 }
 const { OrthogonalRouter, pathData, pathMiddle } = await load("src/routing.ts");
 const { LayoutDraft } = await load("src/layout-edit.ts");
+const { formatCounter } = await load("src/shared.ts");
 
 function orthogonal(points) {
   assert.ok(points.length >= 2);
@@ -204,4 +205,13 @@ test("a fractional map origin still gives whole-number positions", () => {
   const edit = new LayoutDraft("entry", "Site", origin, nodes, [{ restId: "*1", x: 340 - origin.x, y: -20 - origin.y }]);
   assert.deepEqual(edit.positions.get("*1"), { x: 340, y: -20 });
   assert.deepEqual(edit.changes(), []);
+});
+
+test("link counters: bytes in KiB or MiB, a figure with a unit unchanged", () => {
+  assert.equal(formatCounter("512"), "512 B");
+  assert.equal(formatCounter("1536"), "1.5 KiB");
+  assert.equal(formatCounter("108528"), "106 KiB");
+  assert.equal(formatCounter("1048575"), "1.0 MiB");
+  assert.equal(formatCounter("8.9MiB"), "8.9MiB");
+  assert.equal(formatCounter(null), "–");
 });

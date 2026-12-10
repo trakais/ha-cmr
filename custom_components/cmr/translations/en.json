@@ -219,6 +219,18 @@
     },
     "rule_nothing_to_do": {
       "message": "Every device in {rule} is already up to date."
+    },
+    "offer_changed": {
+      "message": "The RouterOS offer for {device} changed. Check its current version and update again."
+    },
+    "unsupported_version": {
+      "message": "Cannot verify a supported target for {version}. CMR requires RouterOS 7.26 or later, including prerelease builds."
+    },
+    "rule_disabled": {
+      "message": "Upgrade rule {rule} is disabled."
+    },
+    "rule_would_stop": {
+      "message": "Rule {rule} stops on the first failure. These devices are offline or have no update: {devices}."
     }
   },
   "selector": {

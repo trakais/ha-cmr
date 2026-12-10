@@ -39,7 +39,7 @@ class PairingFixFlow(RepairsFlow):
             return self.async_abort(reason="not_pending")
         coordinator = entry.runtime_data
         device = coordinator.data.devices.get(str(data.get("device_key")))
-        if device is None or not device.pending:
+        if not coordinator.allow_upgrades or device is None or not device.unpaired:
             return self.async_abort(reason="not_pending")
 
         errors: dict[str, str] = {}
@@ -51,8 +51,9 @@ class PairingFixFlow(RepairsFlow):
                 errors["base"] = "pair_failed"
                 placeholders["detail"] = err.detail
             else:
-                await coordinator.async_request_refresh()
                 return self.async_create_entry(data={})
+            finally:
+                await coordinator.async_request_refresh()
         return self.async_show_form(
             step_id="confirm", data_schema=_CREDENTIALS, errors=errors, description_placeholders=placeholders
         )

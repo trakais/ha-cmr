@@ -15,6 +15,7 @@ import {
   deviceStatus,
   deviceVisual,
   deviceMatches,
+  formatCounter,
   formatDuration,
   labelsFrom,
   modelCode,
@@ -1506,7 +1507,7 @@ export class CmrTopologyCard extends CmrEntryCard<TopologyConfig> {
     const { info } = hover;
     const { a, b, link, poe, ports, endNames } = info;
     const traffic = (end: PortEnd) =>
-      end.tx || end.rx ? html`<span class="mono">↑ ${end.tx ?? "–"} · ↓ ${end.rx ?? "–"}</span>` : "–";
+      end.tx || end.rx ? html`<span class="mono">↑ ${formatCounter(end.tx)} · ↓ ${formatCounter(end.rx)}</span>` : "–";
     return html`<div class="tooltip" style="left:${Math.max(8, hover.x - 150)}px;top:${hover.y}px">
       <div class="tt-title">${a.name} ↔ ${b.name}</div>
       ${link.comment ? html`<div class="muted">${link.comment}</div>` : nothing}

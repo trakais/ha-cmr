@@ -402,7 +402,9 @@ export class CmrStatusCard extends CmrEntryCard<StatusConfig> {
         <div class="t">${d.identity}</div>
         <div class="muted small">${modelName(d)} · ${pairingHint(d)}${state && state !== "busy" ? ` · ${state}` : ""}</div>
       </div>
-      ${canApprove
+      ${d.needs_password && entry.actions && this.hass.user?.is_admin
+        ? html`<a href="/config/repairs">Pair in Repairs</a>`
+        : canApprove
         ? html`<button class="approve" ?disabled=${state === "busy"} @click=${() => this._approve(d)}>
             ${state === "busy" ? "Approving…" : "Approve"}</button>`
         : nothing}

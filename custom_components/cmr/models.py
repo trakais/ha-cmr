@@ -8,6 +8,7 @@ them into numbers, lists and booleans and smooth over known controller quirks.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import re
 from typing import Any
 
@@ -125,6 +126,15 @@ def is_newer(candidate: Any, installed: Any) -> bool:
     return new is not None and old is not None and new > old
 
 
+def cmr_supported_version(version: str) -> bool:
+    """A concrete RouterOS version in the 7.26 series or later, including prereleases."""
+    match = _VERSION.fullmatch(version)
+    return bool(match and (int(match[1]), int(match[2])) >= (7, 26))
+
+
+RELEASE_CHANNELS = {"testing", "stable", "development", "long-term"}
+
+
 def is_prerelease(version: Any) -> bool:
     """True for development, alpha, beta and rc builds."""
     key = version_key(version)
@@ -200,9 +210,11 @@ class PortLink:
     b: PortEnd
 
 
-_PORT_PAIR = re.compile(
-    r"(\*?)([^\s(),*]+)\(([^)]*)\)\s*--\s*(\*?)([^\s(),*]+)\(([^)]*)\)"
-)
+# Where one port end begins: after the start, a `--` (the other end of its
+# pair) or a separator, an optional `*` and the interface name before its `(`.
+# Attribute values never hold a `(`, so this finds the ends whether or not
+# their groups are closed.
+_PORT_START = re.compile(r"(^|--|[\s,;)])(\*?)([^\s(),;*=]+)\(")
 
 
 def _port_end(star: str, name: str, attrs: str) -> PortEnd:
@@ -218,61 +230,29 @@ def _port_end(star: str, name: str, attrs: str) -> PortEnd:
     )
 
 
-_RECORD_START = re.compile(r"^\s*(\*[0-9A-Fa-f]+)\s", re.M)
-# "alerts=0/12 0/9/3/0", tolerating a line break at the space.
-_ALERTS_FIELD = re.compile(r"alerts=(\d+/\d+)\s*(\d+/\d+/\d+/\d+)")
-
-
-def _console_records(text: str) -> dict[str, str]:
-    """Split `print detail show-ids` output into records keyed by id.
-
-    Long values wrap onto indented continuation lines; the line breaks and
-    indentation are dropped so wrapped values read as one token again.
-    """
-    starts = list(_RECORD_START.finditer(text))
-    return {
-        match.group(1): re.sub(r"\s*\r?\n\s*", "", text[match.end() : (starts[i + 1].start() if i + 1 < len(starts) else len(text))])
-        for i, match in enumerate(starts)
-    }
-
-
-def parse_link_details(text: str) -> dict[str, str]:
-    """Map link ids to their `links` value from console `print detail show-ids`.
-
-    REST omits this computed field, so it is read from the console output.
-    `links` is the record's last field and holds no spaces, so the joined
-    record restores it exactly.
-    """
-    out: dict[str, str] = {}
-    for link_id, record in _console_records(text).items():
-        pos = record.rfind("links=")
-        if pos != -1 and record[pos + 6 :].strip():
-            out[link_id] = record[pos + 6 :].strip()
-    return out
-
-
-def parse_device_alerts(text: str) -> dict[str, str]:
-    """Map device ids to their `alerts` counters from console `print detail show-ids`.
-
-    Like `links`, the per-device alert summary is computed on print and never
-    returned over REST, not even as a requested property.
-    """
-    out: dict[str, str] = {}
-    for device_id, record in _console_records(text).items():
-        if match := _ALERTS_FIELD.search(record):
-            out[device_id] = f"{match.group(1)} {match.group(2)}"
-    return out
-
-
 def parse_links(value: Any) -> list[PortLink]:
-    """Parse a link's `links` field.
+    """Parse a link's `links` field as `print detail` returns it.
 
-    Example: "*ether2(poe=powered-on,tx=215.9KiB,rx=7.5MiB)--*ether1(,tx=7.2MiB,rx=126.9KiB)"
+    Example: "*ether2(poe=powered-on,tx=108528,rx=83416--*ether1(,tx=80744,rx=101648".
+    That form leaves each group's `)` out (7.26beta1); the console prints it,
+    with the counters in KiB. Both read the same. A `*` marks a direct link.
     """
-    return [
-        PortLink(_port_end(*m[0:3]), _port_end(*m[3:6]))
-        for m in _PORT_PAIR.findall(str(value or ""))
-    ]
+    text = str(value or "")
+    starts = list(_PORT_START.finditer(text))
+
+    def end(i: int) -> PortEnd:
+        stop = starts[i + 1].start() if i + 1 < len(starts) else len(text)
+        return _port_end(starts[i].group(2), starts[i].group(3), text[starts[i].end() : stop].rstrip(") ,;"))
+
+    links: list[PortLink] = []
+    i = 0
+    while i + 1 < len(starts):
+        if starts[i + 1].group(1) == "--":
+            links.append(PortLink(end(i), end(i + 1)))
+            i += 2
+        else:
+            i += 1
+    return links
 
 
 # ---------------------------------------------------------------------------
@@ -458,6 +438,7 @@ class CmrDevice:
     stale: bool
     alerts: AlertSummary | None
     raw: dict[str, Any] = field(repr=False)
+    registry_key: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_rest(cls, raw: dict[str, Any]) -> CmrDevice:
@@ -495,8 +476,30 @@ class CmrDevice:
 
     @property
     def key(self) -> str:
-        """Stable identifier: the serial, or the identity before pairing."""
-        return self.serial or f"identity:{self.identity}"
+        """A factory-default identity can be shared by multiple waiting devices."""
+        return self.registry_key or self.serial or self.pairing_key
+
+    @property
+    def pairing_key(self) -> str:
+        fingerprint = str(self.raw.get("ids") or "").partition("/")[0].lower()
+        if fingerprint:
+            return "ids:" + hashlib.sha256(fingerprint.encode()).hexdigest()[:32]
+        return f"identity:{self.identity}"
+
+    def same_pairing_device(self, other: CmrDevice) -> bool:
+        """Recognize a pending record across its transition to a managed device."""
+        if self.rest_id != other.rest_id or not self.rest_id:
+            return False
+        if self.serial and other.serial:
+            return self.serial == other.serial
+        if self.raw.get("ids") and other.raw.get("ids"):
+            return self.pairing_key == other.pairing_key
+        return self.identity == other.identity
+
+    @property
+    def needs_password(self) -> bool:
+        parts = dict(part.strip().split(":", 1) for part in (self.state or "").split(",") if ":" in part)
+        return parts.get("device", "").strip() == "password required" or (self.remote_pending and not parts)
 
     @property
     def arch(self) -> str | None:
@@ -519,11 +522,12 @@ class CmrDevice:
         User labels, auto-labels and the identity (a single-device job's
         selector) all count, with the controller's `+`/`-`/`all` grammar.
         """
-        return selector_matches(selector, {self.identity, *self.labels, *self.auto_labels} - {None})
+        return selector_matches(selector, {self.identity, self.board, self.address, *self.labels, *self.auto_labels} - {None})
 
     @property
     def update_available(self) -> bool:
-        return is_newer(self.available_version, self.version)
+        return bool(self.available_version and cmr_supported_version(self.available_version)
+                    and is_newer(self.available_version, self.version))
 
     @property
     def would_downgrade(self) -> bool:
@@ -658,7 +662,7 @@ class CmrNode:
     @property
     def device_identity(self) -> str | None:
         """Identity part of `device` ("Office-GW@192.0.2.1" -> "Office-GW")."""
-        return self.device_ref.split("@", 1)[0] if self.device_ref else None
+        return self.device_ref.rsplit("@", 1)[0] if self.device_ref else None
 
 
 @dataclass
@@ -812,6 +816,7 @@ class CmrSnapshot:
     links: list[CmrLink]
     wifi_networks: list[CmrWifiNetwork] = field(default_factory=list)
     wifi_radios: list[CmrWifiRadio] = field(default_factory=list)
+    duplicate_devices: list[CmrDevice] = field(default_factory=list)
 
     @property
     def controller(self) -> CmrDevice | None:
@@ -820,11 +825,43 @@ class CmrSnapshot:
     def device_by_identity(self, identity: str | None) -> CmrDevice | None:
         if not identity:
             return None
-        return next((d for d in self.devices.values() if d.identity == identity), None)
+        matches = [d for d in self.devices.values() if d.identity == identity]
+        return matches[0] if len(matches) == 1 else None
+
+    def device_by_ref(self, ref: str | None) -> CmrDevice | None:
+        """Resolve CMR's identity@address, including identities that contain @."""
+        if not ref:
+            return None
+        name, sep, address = ref.rpartition("@")
+        if sep:
+            same = [d for d in self.devices.values() if d.identity == name]
+            for device in same:
+                if device.address == address:
+                    return device
+            if len(same) == 1:
+                return self.device_by_identity(ref) or same[0]
+        return self.device_by_identity(ref)
 
     def named_devices(self) -> list[tuple[str, str, str | None]]:
         """(key, identity, address) of every device, for `logparse.find_device`."""
         return [(d.key, d.identity, d.address) for d in self.devices.values()]
+
+    def rule_members(self, rule: dict[str, Any]) -> list[CmrDevice]:
+        return [d for d in (*self.devices.values(), *self.duplicate_devices)
+                if not d.unpaired and d.upgrade_rule == rule.get("name")]
+
+
+def unchecked_upgrade_target(channel: str | None, members: list[CmrDevice]) -> str | None:
+    """Return a blocked target, including channels for which CMR gives us no applicable offer."""
+    if channel and channel not in RELEASE_CHANNELS:
+        return None if cmr_supported_version(channel) else channel
+    for device in members:
+        if channel and device.channel != channel:
+            return f"{channel} ({device.identity})"
+        target = device.available_version or device.version
+        if not target or not cmr_supported_version(target):
+            return target or device.identity
+    return None if members else channel or "unknown"
 
 
 def _items(value: Any) -> list[dict[str, Any]]:
@@ -838,19 +875,33 @@ def _items(value: Any) -> list[dict[str, Any]]:
 def parse_snapshot(raw: dict[str, Any]) -> CmrSnapshot:
     """Turn the raw REST responses (keyed by menu path) into a snapshot."""
     devices: dict[str, CmrDevice] = {}
+    duplicates = []
     for device in (CmrDevice.from_rest(item) for item in _items(raw.get("cmr/device"))):
         seen = devices.get(device.key)
         # A controller was seen with a stale second record for itself (same
         # serial, no L flag): keep the live one, whichever comes first.
         if seen is None or (device.controller, device.connected) >= (seen.controller, seen.connected):
             devices[device.key] = device
+            if seen is not None:
+                duplicates.append(seen)
+        else:
+            duplicates.append(device)
+    rules = _items(raw.get("cmr/upgrade"))
+    records = [*devices.values(), *duplicates]
+    if not any(d.upgrade_rule for d in records):
+        enabled = [r for r in rules if not to_bool(r.get("disabled"))]
+        for device in records:
+            if not device.unpaired:
+                device.upgrade_rule = next((r.get("name") for r in enabled
+                                            if device.matches_labels(r.get("labels") or "all")), None)
     alerts = [CmrAlertRule.from_rest(item) for item in _items(raw.get("cmr/alert"))]
     settings = raw.get("cmr")
     return CmrSnapshot(
         settings=settings if isinstance(settings, dict) else {},
         devices=devices,
         alerts={rule.rest_id: rule for rule in alerts},
-        upgrade_rules=_items(raw.get("cmr/upgrade")),
+        upgrade_rules=rules,
+        duplicate_devices=duplicates,
         upgrade_jobs=_items(raw.get("cmr/upgrade/job")),
         layouts=[CmrLayout.from_rest(item) for item in _items(raw.get("cmr/layout"))],
         nodes=[CmrNode.from_rest(item) for item in _items(raw.get("cmr/layout/node"))],
@@ -890,9 +941,12 @@ def parse_job_devices(rows: Any, snapshot: CmrSnapshot | None = None) -> list[Jo
         key = None
         if snapshot is not None:
             # Identities can repeat; the address tells such devices apart.
-            same = [d for d in snapshot.devices.values() if d.identity == identity]
-            match = next((d for d in same if address and d.address == address), same[0] if same else None)
+            match = snapshot.device_by_ref(row.get("device"))
             key = match.key if match else None
+            if match:
+                if match.identity == row.get("device"):
+                    address = ""
+                identity = match.identity
         out.append(
             JobDevice(
                 identity=identity,

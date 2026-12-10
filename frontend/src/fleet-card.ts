@@ -409,7 +409,9 @@ export class CmrFleetCard extends CmrEntryCard<FleetConfig> {
     const state = this._pairing.get(d.key);
     const canApprove = d.pending && !!this._entry?.actions && !!this.hass.user?.is_admin;
     return html`<span class="offline" title=${pairingHint(d)}>${STATUS_LABEL[status]}</span>
-      ${canApprove
+      ${d.needs_password && this._entry?.actions && this.hass.user?.is_admin
+        ? html`<a href="/config/repairs" @click=${(e: Event) => e.stopPropagation()}>Pair in Repairs</a>`
+        : canApprove
         ? html`<button class="approve" ?disabled=${state === "busy"}
             @click=${(e: Event) => { e.stopPropagation(); this._approve(d); }}>
             ${state === "busy" ? "Approving…" : "Approve"}</button>`

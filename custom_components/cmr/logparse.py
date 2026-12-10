@@ -52,6 +52,13 @@ _SSH_AUTH = re.compile(
 API_SERVICES = {"api", "api-ssl", "rest-api"}
 
 _REBOOT = re.compile(r"\b(rebooted|system started|router was rebooted)\b", re.I)
+_SECRET = re.compile(r'(\b(?:password|passphrase|secret)\s*=\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|(?:\\.|[^\s;)\\])+)', re.I)
+_FORWARDED = re.compile(r"^([^|]+)\|[^|]*\|([^|\s]+?): (.+)$", re.S)
+
+
+def redact_log(text: str) -> str:
+    """Remove credential arguments from RouterOS log and command text."""
+    return _SECRET.sub(r"\1***", text)
 
 
 @dataclass(frozen=True)
@@ -75,7 +82,16 @@ def _topic_severity(topics: list[str]) -> str:
 
 def classify(topics: list[str], message: str) -> LogEvent:
     """Turn one log entry into a categorised event."""
-    message = message.strip()
+    message = redact_log(message.strip())
+    if forwarded := _FORWARDED.match(message):
+        identity, address, body = forwarded.groups()
+        line = _classify(topics, body)
+        line.data["source_device"] = f"{identity}@{address}"
+        return line
+    return _classify(topics, message)
+
+
+def _classify(topics: list[str], message: str) -> LogEvent:
     base = _topic_severity(topics)
 
     if m := _WIFI.match(message):
@@ -191,7 +207,7 @@ def wifi_log_event(item: dict[str, Any]) -> LogEvent | None:
     if not re.fullmatch(_MAC, mac) or event not in ("connected", "disconnected", "failed"):
         return None
     source = str(item.get("source") or "")
-    identity = source.split("@", 1)[0] or None
+    identity = source.rsplit("@", 1)[0] or None
     bssid = str(item.get("bssid") or "").upper() or None
     where = identity or bssid or "Wi-Fi"
     title = {
@@ -236,7 +252,12 @@ def find_device(text: str, devices: Sequence[tuple[str, str, str | None]]) -> st
     identity = find_identity(text, [identity for _, identity, _ in devices])
     if identity:
         same = [(key, address) for key, ident, address in devices if ident == identity]
-        return next((key for key, address in same if address and f"{identity}@{address}" in text), same[0][0])
+        addressed = [key for key, address in same if address and
+                     re.search(re.escape(f"{identity}@{address}") + r"(?![.\w:])", text)]
+        if len(addressed) == 1:
+            return addressed[0]
+        if len(same) == 1:
+            return same[0][0]
     owners: dict[str, list[str]] = {}
     for key, _, address in devices:
         if address:
@@ -279,7 +300,7 @@ def parse_router_time(text: str, now_local: datetime) -> datetime | None:
 def gmt_offset_seconds(value: Any) -> int:
     """The clock's gmt-offset: "+03:00", "-05:30" or seconds."""
     text = str(value or "0").strip()
-    if m := re.fullmatch(r"([+-])(\d{1,2}):(\d{2})", text):
+    if m := re.fullmatch(r"([+-])(\d{1,2}):?(\d{2})", text):
         seconds = int(m.group(2)) * 3600 + int(m.group(3)) * 60
         return -seconds if m.group(1) == "-" else seconds
     try:

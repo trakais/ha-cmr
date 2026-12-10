@@ -12,7 +12,8 @@ from .const import CONF_WEBHOOK_ID
 from .coordinator import CmrConfigEntry
 
 # WiFi secrets are dropped when read (coordinator.SECRET_PATHS); listed here too in case.
-TO_REDACT = {CONF_PASSWORD, CONF_USERNAME, CONF_WEBHOOK_ID, "ids", "security.passphrase", "security.eap-password"}
+TO_REDACT = {CONF_PASSWORD, CONF_USERNAME, CONF_WEBHOOK_ID, "ids", "security.passphrase", "security.eap-password",
+             "action.http-url", "action.http-headers", "action.http-body"}
 
 
 async def async_get_config_entry_diagnostics(

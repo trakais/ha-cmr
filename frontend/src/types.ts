@@ -33,6 +33,7 @@ export interface CmrDevice {
   pending: boolean;
   /** Pairing waits for approval on the device itself (p flag). */
   remote_pending: boolean;
+  needs_password: boolean;
   stale: boolean;
   alerts: AlertCounts | null;
   device_id: string | null;

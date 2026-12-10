@@ -24,6 +24,7 @@ export function deviceStatus(device: CmrDevice): Status {
 
 /** Where a pending pairing has to be approved. */
 export function pairingHint(device: CmrDevice): string {
+  if (device.needs_password) return device.pending ? "approve with the device password" : "enter the device password";
   if (device.pending) return "approve on the controller";
   if (device.remote_pending) return "approve on the device";
   return "";
@@ -92,6 +93,16 @@ export function formatDuration(seconds: number | null | undefined): string {
   if (h) return `${h}h ${m}m`;
   if (m) return `${m}m`;
   return `${Math.floor(seconds)}s`;
+}
+
+/** A link counter as the controller gives it: bytes ("108528") shown in KiB/MiB; a figure with a unit stays as is. */
+export function formatCounter(value: string | null | undefined): string {
+  if (!value) return "–";
+  if (!/^\d+$/.test(value)) return value;
+  const n = Number(value);
+  if (Math.round(n / 1024) >= 1024) return `${(n / 1048576).toFixed(1)} MiB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(n >= 10240 ? 0 : 1)} KiB`;
+  return `${n} B`;
 }
 
 /** Controller first, then by identity. */

@@ -232,6 +232,7 @@ class InsightEngine:
                     changes.append(("resolved", insight))
         # A device removed from the controller is no longer "offline".
         present = {f"device_offline:{device['key']}" for device in devices}
+        self._dismissed.intersection_update(present)
         for key in [k for k in self.active if k.startswith("device_offline:") and k not in present]:
             insight = self.active.pop(key)
             insight.resolved = now

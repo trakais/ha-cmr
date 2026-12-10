@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from aiohttp import web
 
@@ -14,6 +14,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 
+from .api import CmrApi, CmrApiError
 from .const import (
     CONF_WEBHOOK_BASE_URL,
     CONF_WEBHOOK_ID,
@@ -24,7 +25,7 @@ from .const import (
 )
 from .coordinator import CmrConfigEntry
 from .logparse import find_device
-from .models import CmrAlertRule, CmrSnapshot, to_int
+from .models import CmrAlertRule, CmrSnapshot, parse_snapshot, to_int
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -61,7 +62,6 @@ _EVENT_FIELDS = (
     "available_version", "upgrade_version", "upgrade_state", "upgrade_error",
     "iface", "iface_change", "job_devices", "job_upgraded", "job_run_time",
 )
-_PAIR = re.compile(r'"([\w-]+)"\s*:\s*"((?:[^"\\]|\\.)*)"')
 
 
 def default_base_url(hass: HomeAssistant) -> str | None:
@@ -113,7 +113,12 @@ def alert_http_action(base_url: str | None, webhook_id: str, rule_id: str) -> di
 
 
 def pushes_to_home_assistant(http_url: str | None, webhook_id: str) -> bool:
-    return bool(http_url) and webhook_id in str(http_url)
+    if not http_url or not webhook_id:
+        return False
+    try:
+        return urlsplit(http_url).path.endswith(f"/api/webhook/{webhook_id}")
+    except ValueError:
+        return False
 
 
 async def async_apply_alert_webhooks(
@@ -132,15 +137,21 @@ async def async_apply_alert_webhooks(
     return done, failures
 
 
-async def async_remove_alert_webhooks(api: Any, snapshot: Any, webhook_id: str) -> tuple[int, list[str]]:
+async def async_remove_alert_webhooks(api: CmrApi, webhook_id: str) -> tuple[int, list[str]]:
     """Clear the HTTP action of the rules that push to this webhook; other webhooks stay."""
+    try:
+        snapshot = parse_snapshot({"cmr/alert": await api.get("cmr/alert")})
+    except CmrApiError as err:
+        return 0, [err.detail]
     done = 0
     failures: list[str] = []
     for rule in snapshot.alerts.values():
         if not pushes_to_home_assistant(rule.webhook_url, webhook_id):
             continue
         try:
-            for field in _HTTP_FIELDS:
+            for field in reversed(_HTTP_FIELDS):
+                if not rule.raw.get(field):
+                    continue
                 await api.post("cmr/alert/unset", {"numbers": rule.rest_id, "value-name": field})
         except Exception as err:  # noqa: BLE001
             failures.append(f"{rule.name}: {getattr(err, 'detail', err)}")
@@ -149,17 +160,19 @@ async def async_remove_alert_webhooks(api: Any, snapshot: Any, webhook_id: str) 
     return done, failures
 
 
-def parse_payload(text: str) -> dict[str, Any]:
-    """Decode an alert body, tolerating JSON broken by unescaped quotes."""
-    text = text.strip()
-    if not text:
-        return {}
+def parse_payload(text: str) -> dict[str, Any] | None:
+    """Only unambiguous fields in a flat object can identify an alert."""
+    def fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = dict(pairs)
+        if len(result) != len(pairs) or any(isinstance(v, (dict, list)) for v in result.values()):
+            raise ValueError("Expected unique fields with scalar values")
+        return result
+
     try:
-        decoded = json.loads(text)
-    except ValueError:
-        pairs = dict(_PAIR.findall(text))
-        return pairs or {"message": text}
-    return decoded if isinstance(decoded, dict) else {"message": decoded}
+        decoded = json.loads(text, object_pairs_hook=fields)
+    except (ValueError, RecursionError):
+        return None
+    return decoded if isinstance(decoded, dict) else None
 
 
 def pushed_rule(snapshot: CmrSnapshot, alert: dict[str, Any]) -> CmrAlertRule | None:
@@ -210,13 +223,13 @@ def normalize_alert(payload: dict[str, Any]) -> dict[str, Any]:
         "rule_id": value("rule_id"),
         "severity": severity if severity in SEVERITIES else "medium",
         "category": category.split(",")[0].strip() if category else None,
-        "device": value("device") or value("identity"),
+        "device": value("device") if "device" in payload else value("identity"),
         "serial": value("serial"),
         "address": value("address"),
         "version": value("version"),
         **{key: value(key) for key in _EVENT_FIELDS},
         "message": value("message"),
-        "test": any(str(v) == TEST_VALUE for v in payload.values()),
+        "test": any(payload.get(k) == TEST_VALUE for k in _BODY_FIELDS if k != "message"),
     }
     alert["message"] = alert["message"] or alert_summary(alert)
     return alert
@@ -228,11 +241,19 @@ def async_register_webhook(hass: HomeAssistant, entry: CmrConfigEntry) -> None:
     webhook_id = entry.data[CONF_WEBHOOK_ID]
 
     async def handle(hass: HomeAssistant, _id: str, request: web.Request) -> web.Response:
-        payload = parse_payload(await request.text()) or dict(request.query)
-        alert = normalize_alert(payload)
+        text = await request.text()
+        if text.strip():
+            payload = parse_payload(text)
+        elif len(request.query) != len(set(request.query)):
+            text, payload = request.query_string, None
+        else:
+            payload = dict(request.query)
+        alert = normalize_alert(payload or {})
+        if payload is None:
+            alert["message"] = text
         coordinator = entry.runtime_data
         device = None
-        rule = pushed_rule(coordinator.data, alert) if coordinator.data else None
+        rule = pushed_rule(coordinator.data, alert) if coordinator.data and payload is not None else None
         if rule is not None and alert["alert"] == "alert":
             alert["alert"] = rule.name  # the name placeholder didn't come through
         if alert["test"]:
@@ -242,11 +263,12 @@ def async_register_webhook(hass: HomeAssistant, entry: CmrConfigEntry) -> None:
                 coordinator.eventlog.add_test_push(alert)
             return web.Response(status=200, text="ok")
         del alert["test"]
-        if coordinator.data:
+        if coordinator.data and payload is not None:
             snapshot = coordinator.data
-            device = snapshot.devices.get(alert["serial"] or "") or snapshot.device_by_identity(
-                alert["device"]
-            )
+            device = next((d for d in snapshot.devices.values() if alert["serial"] and d.serial == alert["serial"]), None)
+            if device is None and alert["device"]:
+                ref = alert["device"] + ("@" + alert["address"] if alert["address"] else "")
+                device = snapshot.device_by_ref(ref)
             if device is None and not (rule and rule.scope == "system"):
                 # No usable placeholders: the device may still be named in the text.
                 text = " ".join(alert.get(k) or "" for k in ("device", "address", "message"))

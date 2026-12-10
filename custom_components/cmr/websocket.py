@@ -26,7 +26,7 @@ from .api import CmrApiError, CmrNotFoundError
 from .const import DOMAIN
 from .coordinator import CmrConfigEntry, CmrCoordinator
 from .layout_edit import LayoutEditError, async_move_nodes, async_set_layout_scale, node_revision
-from .models import CmrSnapshot, CmrWifiNetwork, CmrWifiRadio, parse_job_devices, wifi_targets
+from .models import CmrSnapshot, CmrWifiNetwork, CmrWifiRadio, parse_job_devices, unchecked_upgrade_target, wifi_targets
 from .pairing import async_pair
 from .webhook import (
     alert_setup_script,
@@ -161,6 +161,7 @@ def serialize_entry(hass: HomeAssistant, entry: CmrConfigEntry) -> dict[str, Any
             "connected": d.connected,
             "pending": d.pending,
             "remote_pending": d.remote_pending,
+            "needs_password": d.needs_password,
             "stale": d.stale,
             "alerts": asdict(d.alerts) if d.alerts else None,
             "device_id": device_id(d.key),
@@ -204,7 +205,7 @@ def serialize_entry(hass: HomeAssistant, entry: CmrConfigEntry) -> dict[str, Any
     ]
     nodes = []
     for node in snapshot.nodes:
-        device = snapshot.device_by_identity(node.device_identity)
+        device = snapshot.device_by_ref(node.device_ref)
         nodes.append(
             {
                 "id": node.rest_id,
@@ -351,7 +352,7 @@ async def ws_alert_push(
         base = url.rsplit("/api/webhook/", 1)[0]
         done, failures = await async_apply_alert_webhooks(coordinator.api, coordinator.data, base, webhook_id)
     else:
-        done, failures = await async_remove_alert_webhooks(coordinator.api, coordinator.data, webhook_id)
+        done, failures = await async_remove_alert_webhooks(coordinator.api, webhook_id)
     await coordinator.async_request_refresh()
     connection.send_result(msg["id"], {"done": done, "failures": failures})
 
@@ -378,16 +379,18 @@ async def ws_pair(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
         connection.send_error(msg["id"], "not_allowed", "Actions on the controller are not allowed in the options")
         return
     device = coordinator.data.devices.get(msg["device_key"])
-    if device is None or not device.pending:
+    if device is None or not device.unpaired:
         connection.send_error(msg["id"], "not_pending", "This device is not waiting for approval on the controller")
         return
     try:
-        await async_pair(coordinator.api, device, msg.get("username"), msg.get("password"))
+        paired_key = await async_pair(coordinator.api, device, msg.get("username"), msg.get("password"))
     except CmrApiError as err:
         connection.send_error(msg["id"], "pair_failed", err.detail)
         return
-    connection.send_result(msg["id"], {"device_key": device.key})
-    await coordinator.async_request_refresh()
+    finally:
+        await coordinator.async_request_refresh()
+    current = next((d for d in coordinator.data.devices.values() if d.rest_id == device.rest_id), None)
+    connection.send_result(msg["id"], {"device_key": current.key if current else paired_key})
 
 
 def _coordinate(value: Any) -> int:
@@ -510,12 +513,25 @@ async def ws_job_action(hass: HomeAssistant, connection: websocket_api.ActiveCon
     coordinator = _acting_coordinator(connection, msg)
     if coordinator is None:
         return
-    job = next((job for job in coordinator.data.upgrade_jobs if job.get(".id") == msg["job_id"]), None)
+    try:
+        paths = ("cmr/upgrade/job", "cmr/device") if msg["action"] == "run_next" else ("cmr/upgrade/job",)
+        snapshot = await coordinator.async_upgrade_snapshot(*paths)
+    except CmrApiError as err:
+        connection.send_error(msg["id"], "job_action_failed", err.detail)
+        return
+    job = next((job for job in snapshot.upgrade_jobs if job.get(".id") == msg["job_id"]), None)
     state = (job or {}).get("state") or "scheduled"
     allowed = state == "scheduled" if msg["action"] == "run_next" else state in _CANCELLABLE
     if job is None or not allowed:
         connection.send_error(msg["id"], "not_allowed_now", f"Not possible for a job that is {state}")
         return
+    if msg["action"] == "run_next":
+        members = [d for d in (*snapshot.devices.values(), *snapshot.duplicate_devices)
+                   if not d.unpaired and d.matches_labels(job.get("labels") or "all")]
+        if blocked := unchecked_upgrade_target(job.get("channel"), members):
+            connection.send_error(msg["id"], "unsupported_version",
+                                  f"Cannot verify a CMR-compatible RouterOS target (7.26 or later) for {blocked}.")
+            return
     try:
         if msg["action"] == "cancel":
             await async_cancel_job(coordinator.api, msg["job_id"])

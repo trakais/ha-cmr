@@ -279,3 +279,19 @@ def test_find_device_by_identity_or_address():
     assert logparse.find_device("CPU 90% on 198.51.100.1", devices) is None  # NAT: shared address
     assert logparse.find_device("CPU 90% on 192.0.2.100", devices) is None
     assert logparse.find_device("nothing here", devices) is None
+
+
+def test_forwarded_log_source_redaction_and_compact_offsets():
+    assert logparse.gmt_offset_seconds("+0300") == 10800
+    assert logparse.gmt_offset_seconds("-0530") == -19800
+    event = logparse.classify(["interface", "info"], "Floor@A|switch|192.0.2.1: ether1 link down")
+    assert event.category == "link" and event.data["source_device"] == "Floor@A@192.0.2.1"
+    message = r'password="example \"one\"" security.passphrase="example two" secret=example3 ssid=kept'
+    clean = logparse.redact_log(message)
+    assert "example" not in clean and "ssid=kept" in clean and clean.count("***") == 3
+    assert "example" not in logparse.classify(["system", "info"], message).title
+    assert "example" not in logparse.redact_log('password="example unclosed')
+    assert logparse.redact_log(r"secret=one\ two value=kept") == "secret=*** value=kept"
+    twins = [("a", "MikroTik", "192.0.2.1"), ("b", "MikroTik", "192.0.2.10")]
+    assert logparse.find_device("MikroTik@192.0.2.10 is offline", twins) == "b"
+    assert logparse.find_device("MikroTik is offline", twins) is None

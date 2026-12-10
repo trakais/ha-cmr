@@ -2,8 +2,8 @@
 
 MikroTik's public product API returns JSON shaped `{"data": [{"product_code",
 "product_name", "product_status", "url", "images": {"small": [...],
-"large": [...]}, "parameters": [...]}, ...]}`. The list is fetched at most once
-a day and shared by all controllers.
+"large": [...]}, "parameters": [...]}, ...]}`. The populated catalog refreshes daily and is shared by all
+controllers. An empty catalog retries after five minutes.
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ CATALOG_URL = (
     "&is_history&is_active&img_type=webp"
 )
 REFRESH = timedelta(days=1)
+FIRST_FETCH_RETRY = timedelta(minutes=5)
 STORE_VERSION = 1
 # Bumped when compact_product() keeps more fields, so an older cache is
 # refetched at once (its photos still serve until the fetch succeeds; the
@@ -94,12 +95,17 @@ class ProductCatalog:
             self._loaded = True
 
     @callback
+    def _fresh(self) -> bool:
+        interval = REFRESH if self.products else FIRST_FETCH_RETRY
+        return self._fetched is not None and dt_util.utcnow() - self._fetched < interval
+
+    @callback
     def async_schedule_refresh(self) -> None:
         """Refetch in the background when due: polls never wait for the
         internet, and one fetch serves every controller."""
         if self._refresh_task and not self._refresh_task.done():
             return
-        if self._loaded and self._fetched and dt_util.utcnow() - self._fetched < REFRESH:
+        if self._loaded and self._fresh():
             return
         self._refresh_task = self.hass.async_create_background_task(
             self.async_refresh(), f"{DOMAIN} product catalog"
@@ -110,7 +116,7 @@ class ProductCatalog:
         url = CATALOG_URL
         await self.async_load()
         now = dt_util.utcnow()
-        if self._fetched and now - self._fetched < REFRESH:
+        if self._fresh():
             return
         try:
             products = await async_fetch_products(async_get_clientsession(self.hass), url)

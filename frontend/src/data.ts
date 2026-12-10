@@ -106,20 +106,25 @@ export function pickEntry(entries: CmrEntry[] | undefined, entryId?: string): Cm
 export type RuleDevicesState = string[] | "loading" | "error" | "unsupported";
 
 // Shared by every card on the page; a result is good for half a minute.
-const ruleDevicesCache = new Map<string, { at: number; keys: string[] }>();
+const ruleDevicesCache = new Map<string, { at: number; result: Promise<string[]> }>();
 const RULE_DEVICES_TTL = 30_000;
 
 async function fetchRuleDevices(hass: HassLike, entryId: string, ruleId: string): Promise<string[]> {
   const key = `${entryId}/${ruleId}`;
   const hit = ruleDevicesCache.get(key);
-  if (hit && Date.now() - hit.at < RULE_DEVICES_TTL) return hit.keys;
-  const result = await hass.connection.sendMessagePromise<{ devices: string[] }>({
+  if (hit && Date.now() - hit.at < RULE_DEVICES_TTL) return hit.result;
+  const result = hass.connection.sendMessagePromise<{ devices: string[] }>({
     type: "cmr/alert_devices",
     entry_id: entryId,
     rule_id: ruleId,
-  });
-  ruleDevicesCache.set(key, { at: Date.now(), keys: result.devices });
-  return result.devices;
+  }).then((reply) => reply.devices);
+  ruleDevicesCache.set(key, { at: Date.now(), result });
+  try {
+    return await result;
+  } catch (err) {
+    if (ruleDevicesCache.get(key)?.result === result) ruleDevicesCache.delete(key);
+    throw err;
+  }
 }
 
 /**
@@ -130,6 +135,7 @@ async function fetchRuleDevices(hass: HassLike, entryId: string, ruleId: string)
 export class RuleDevices {
   private state = new Map<string, RuleDevicesState>();
   private stale = new Set<string>();
+  private latest = new Map<string, Promise<string[]>>();
 
   constructor(private onChange: () => void) {}
 
@@ -139,10 +145,15 @@ export class RuleDevices {
     if (current !== undefined && !this.stale.has(key)) return current;
     this.stale.delete(key);
     if (current === undefined) this.state.set(key, "loading");
-    fetchRuleDevices(hass, entryId, ruleId)
-      .then((keys) => this.state.set(key, keys))
-      .catch((err: { code?: string }) => this.state.set(key, err?.code === "unsupported" ? "unsupported" : "error"))
-      .finally(() => this.onChange());
+    const request = fetchRuleDevices(hass, entryId, ruleId);
+    this.latest.set(key, request);
+    const apply = (value: RuleDevicesState) => {
+      if (this.latest.get(key) !== request) return;
+      this.latest.delete(key);
+      this.state.set(key, value);
+      this.onChange();
+    };
+    request.then(apply, (err) => apply(err?.code === "unsupported" ? "unsupported" : "error"));
     return this.state.get(key)!;
   }
 
@@ -184,14 +195,16 @@ export class JobDevices {
     const current = this.state.get(key);
     if (current?.version === version) return current.value;
     const value: JobDevicesState = current?.value ?? "loading";
-    this.state.set(key, { version, value });
+    const read = { version, value };
+    this.state.set(key, read);
+    const apply = (value: JobDevicesState) => {
+      if (this.state.get(key) !== read) return;
+      read.value = value;
+      this.onChange();
+    };
     hass.connection
       .sendMessagePromise<{ devices: JobDevice[] }>({ type: "cmr/job_devices", entry_id: entryId, job_id: job.id })
-      .then((result) => this.state.set(key, { version, value: result.devices }))
-      .catch((err: { code?: string }) =>
-        this.state.set(key, { version, value: err?.code === "unsupported" ? "unsupported" : "error" }),
-      )
-      .finally(() => this.onChange());
+      .then((result) => apply(result.devices), (err) => apply(err?.code === "unsupported" ? "unsupported" : "error"));
     return value;
   }
 }

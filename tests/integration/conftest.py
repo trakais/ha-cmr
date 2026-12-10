@@ -112,6 +112,8 @@ class FakeController:
         raise CmrNotFoundError(f"PATCH {path}: no such item", "no such item")
 
     def _get(self, path: str) -> Any:
+        if path.startswith("cmr/device/*"):
+            return dict(next(d for d in self.devices if d[".id"] == path.split("/")[-1]))
         if path.startswith("file?name="):
             name = unquote(path.removeprefix("file?name="))
             if name not in self.files:
@@ -129,13 +131,14 @@ class FakeController:
             ]
         if path not in self.data:
             raise CmrNotFoundError(f"GET {path}: no such command", "no such command")
-        items = copy.deepcopy(self.data[path])
-        if path == "cmr/device":
+        return self._print(path, detail=False)
+
+    def _print(self, menu: str, detail: bool) -> list[dict[str, Any]]:
+        items = copy.deepcopy(self.data[menu])
+        # Computed on print: only a `print` with `detail` returns them.
+        if not detail and (field := {"cmr/device": "alerts", "cmr/layout/link": "links"}.get(menu)):
             for item in items:
-                item.pop("alerts", None)  # computed: only on an explicit print
-        if path == "cmr/layout/link":
-            for item in items:
-                item.pop("links", None)  # computed, and never returned over REST
+                item.pop(field, None)
         return items
 
     def _post(self, path: str, payload: dict[str, Any]) -> Any:
@@ -149,10 +152,8 @@ class FakeController:
             offset = int(payload["offset"])
             # What the client gets from the router's raw bytes by reading them as Latin-1.
             return [{"data": self.files[payload["file"]][0][offset:offset + chunk].decode("latin-1")}]
-        if path == "cmr/device/print" and ".proplist" in payload:
-            return [{".id": d[".id"], "alerts": d.get("alerts", "")} for d in self.devices]
-        if path == "cmr/layout/link/print":
-            return []  # the real controller returns nothing here
+        if path in ("cmr/device/print", "cmr/layout/link/print"):
+            return self._print(path.removesuffix("/print"), detail=bool(payload.get("detail")))
         if path == "log/print":
             return []
         if path == "cmr/device/wifi-logs":
@@ -167,14 +168,12 @@ class FakeController:
             if not self.console_ok:
                 raise CmrAuthError("POST execute: not enough permissions", "not enough permissions")
             script = payload.get("script", "")
-            if script.startswith("/cmr/device/"):
-                return {"ret": self.device_console_output()}
             if "show-devices" in script:
                 rule_id = script.split("show-devices ", 1)[1].split()[0]
                 if rule_id not in {r[".id"] for r in self.data["cmr/alert"]}:
                     raise CmrNotFoundError("POST execute: no such item", "no such item")
                 return {"ret": "".join(f"{d}\n" for d in self.alert_devices.get(rule_id, []))}
-            return {"ret": self.link_console_output()}
+            return {"ret": ""}
         if path == "cmr/alert/unset":
             for rule in self.data["cmr/alert"]:
                 if rule[".id"] == payload.get("numbers"):
@@ -183,7 +182,9 @@ class FakeController:
         if path == "cmr/device/pair":
             for d in self.devices:
                 if d[".id"] == payload.get("numbers"):
-                    d.pop("pending", None)  # approved: the device is managed from now on
+                    d.pop("pending", None)
+                    d.pop("remote-pending", None)
+                    d.pop("state", None)
             return [{"device": payload.get("numbers"), "status": "paired"}]
         if path == "cmr/device/upgrade" and self.install_job_state:
             job = {".id": f"*{len(self.data['cmr/upgrade/job']) + 100:X}", "state": self.install_job_state,
@@ -215,31 +216,6 @@ class FakeController:
                 raise CmrNotFoundError(f"POST {path}: no such item", "no such item")
             return []
         raise CmrNotFoundError(f"POST {path}: no such command", "no such command")
-
-    def device_console_output(self) -> str:
-        lines = []
-        for d in self.devices:
-            flags = ("L" if d.get("controller") == "true" else "") + ("C" if d.get("connected") == "true" else "")
-            ids = d["ids"]
-            lines.append(
-                f" {d['.id']} {flags or ' '}  ids={ids[:40]}\n        {ids[40:]} peer={d['peer']} board=\"{d['board']}\""
-                f" version=\"{d['version']}\"\n        labels={d['labels']}"
-                + (f" alerts={d['alerts']}" if d.get("alerts") else "")  # unpaired devices have none yet
-                + f" serial=\"{d['serial']}\""
-                f"\n        identity=\"{d['identity']}\""
-            )
-        return "\n \n".join(lines) + "\n"
-
-    def link_console_output(self) -> str:
-        lines = []
-        for link in self.data["cmr/layout/link"]:
-            line = f" {link['.id']}   layout={link['layout']} node1={link['node1']} node2={link['node2']}"
-            if link.get("links"):
-                # Long values wrap onto indented continuation lines on the console.
-                value = link["links"]
-                line += f" links={value[:30]}\n          {value[30:]}"
-            lines.append(line)
-        return "\n".join(lines) + "\n"
 
 
 @pytest.fixture(autouse=True)
